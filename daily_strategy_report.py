@@ -1,5 +1,5 @@
 """
-台指策略日報自動生成 v2.9
+台指策略日報自動生成 v2.11
 ================================================================
 每天早上 8:00 由 GitHub Actions 自動執行
 
@@ -47,6 +47,21 @@ v2.10 變更（修正「昨天喊空單續抱、今天卻顯示空手觀望」�
      兩者不一致時終端機會印出「⚠️ 歷史部位被改寫」。
   ② apply_signal_cache() 除 ml/ms 外，門票 gL/gS 也一併鎖定
      （出場條件 esig 會用到 gS/gL，v2.9 沒鎖，是歷史被改寫的主因之一）。
+================================================================
+v2.11 變更（0053 於 2026/12/01 後 1 拆 8 並更名，Yahoo 自 12/02 起無資料，
+            電金比變成 nan → 多空門票第③關同時失效）：
+  ★ 只換「電金比的資料來源」，交易邏輯／參數／門票條件／ffill 規則完全不動。
+  ① 電金比改用證交所官方「電子類指數 / 金融保險類指數」（不分割、不配息、
+     無 ETF 費用與追蹤誤差），存於 ./cache/sector_index_cache.csv。
+     首次執行補最近 SECTOR_INIT_TDAYS 個交易日（足夠計算 EF_MA60 與動態權重），
+     之後每次額外往前補 SECTOR_BACKFILL_TDAYS 日，逐步補齊 2019 年起的歷史。
+  ② 換源發生在行情快取凍結「之後」：market_data_cache.csv 內的 0053/0055 歷史
+     原樣保留，已鎖定的 signal_cache.csv 不受影響，歷史績效不會被改寫。
+  ③ 多層保護，任何一層失敗都不會讓日報中斷：
+     - 證交所當日抓不到 → 沿用快取中最近一天的指數（與原本 df.ffill() 規則一致）
+     - 快取指數不足（例如首次執行就被擋）→ 退回原本的 0053/0055 欄位，
+       並自動修正分割造成的價格斷層後 ffill，保證電金比不會是 nan
+     - 因子表顯示資料延遲天數／備援來源；萬一仍有 nan，顯示「—」不顯示 nan
 ================================================================
 """
 
@@ -141,6 +156,16 @@ SIGNAL_MATURE_TDAYS = FWD_DAYS + DYN_WINDOW   # = 80（僅供參考，不再用�
 # 更早的一律以快取為準，不再被回溯調整改寫。
 DATA_FREEZE_TDAYS   = 10
 
+# ── ★ v2.11 電金比資料來源（證交所類股指數）──────────────────────
+SECTOR_CACHE          = CACHE_DIR / "sector_index_cache.csv"  # date, ELEC_IDX, FIN_IDX, status
+SECTOR_INIT_TDAYS     = 150   # 至少補齊最近 N 個交易日（EF_MA60 + 動態權重視窗約需 80 日）
+SECTOR_BACKFILL_TDAYS = 40    # 之後每次執行額外往前補 N 日，直到 2019 年起補齊
+SECTOR_TIME_BUDGET    = 420   # 本段最多花幾秒（workflow 上限 30 分鐘）
+SECTOR_REQ_SLEEP      = 2.0   # 每次請求間隔秒數，避免被證交所擋 IP
+SECTOR_MIN_COVER      = 75    # 最近 80 個交易日至少有這麼多天的指數，才改用指數算電金比
+# 執行狀態（供因子表顯示）：source = "twse" / "etf"；stale_days = 最新幾日沿用前值
+EF_STATUS = {"source": "etf", "stale_days": 0, "last_date": None}
+
 BASE_L = {'fL1':1.0,'fL2':1.0,'fL3':2.0,'fL4':2.0,'fL5':2.0,'fL6':1.0,'fL7':0.5,
           'fL8':1.0,'fL9':1.0,'fL10':1.0,'fL11':0.5,'fL12':1.0}
 BASE_S = {'fS1':1.5,'fS2':1.0,'fS3':2.0,'fS4':2.0,'fS5':2.0,'fS6':1.0,'fS7':0.5,
@@ -226,6 +251,248 @@ def freeze_market_data(df: pd.DataFrame) -> pd.DataFrame:
         print(f"  ⚠️  行情快取寫入失敗（不影響本次日報）：{e}")
 
     return out.reset_index(drop=True)
+
+
+# ═══════════════════════════════════════════════════════════════
+# ★ v2.11 電金比資料來源：證交所 電子類 / 金融保險類 指數
+#   只負責「提供 ELEC / FIN 兩欄的數值」，不碰任何交易邏輯。
+# ═══════════════════════════════════════════════════════════════
+_TWSE_MI_INDEX = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+_ELEC_NAMES = ("電子類指數", "電子工業類指數")
+_FIN_NAMES  = ("金融保險類指數",)
+
+
+def _clean_name(s) -> str:
+    import re
+    return re.sub(r"<[^>]+>", "", str(s)).replace(" ", "").replace("\u3000", "").strip()
+
+
+def _to_float(s) -> float:
+    try:
+        return float(str(s).replace(",", "").strip())
+    except Exception:
+        return np.nan
+
+
+def _iter_rows(obj):
+    """遞迴找出 JSON 裡所有表格資料列（相容 MI_INDEX 新版 tables[] 與舊版 dataN 格式）"""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_rows(v)
+    elif isinstance(obj, list):
+        if obj and all(isinstance(r, list) for r in obj):
+            for r in obj:
+                yield r
+        else:
+            for v in obj:
+                yield from _iter_rows(v)
+
+
+def _parse_sector_json(js):
+    """回傳 (elec, fin, status)；status: ok / nodata（休市或無資料）/ noname（有資料但找不到指數名稱）"""
+    if not isinstance(js, dict) or js.get("stat") != "OK":
+        return np.nan, np.nan, "nodata"
+    elec = fin = np.nan
+    n_idx_rows = 0
+    for row in _iter_rows(js):
+        if len(row) < 2:
+            continue
+        nm = _clean_name(row[0])
+        if nm.endswith("指數"):
+            n_idx_rows += 1
+        if nm in _ELEC_NAMES and np.isnan(elec):
+            elec = _to_float(row[1])
+        elif nm in _FIN_NAMES and np.isnan(fin):
+            fin = _to_float(row[1])
+    if n_idx_rows == 0:                       # stat=OK 但沒有任何指數列（非交易日）
+        return np.nan, np.nan, "nodata"
+    if np.isnan(elec) or np.isnan(fin):
+        return elec, fin, "noname"
+    return elec, fin, "ok"
+
+
+def _fetch_twse_sector_one(dt):
+    """抓單一交易日的電子類 / 金融保險類收盤指數。回傳 (elec, fin, status)，status 另有 error（連線/格式錯誤）"""
+    last = (np.nan, np.nan, "error")
+    for typ in ("IND", "MS"):        # 收盤指數資訊 → 找不到再試大盤統計資訊
+        try:
+            r = requests.get(_TWSE_MI_INDEX,
+                             params={"date": dt.strftime("%Y%m%d"), "type": typ, "response": "json"},
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            js = r.json()
+        except Exception:
+            return np.nan, np.nan, "error"
+        res = _parse_sector_json(js)
+        if res[2] in ("ok", "nodata"):
+            return res
+        last = res
+    return last
+
+
+def update_sector_cache(trade_dates) -> pd.DataFrame:
+    """
+    依「行情資料中的交易日」補抓證交所類股指數並存檔。
+    - status=ok 的日期永久保留、不再重抓（與行情凍結精神一致）
+    - nodata 只在最近 3 個交易日內重試；error / noname 不寫入，下次再試
+    - 受 SECTOR_TIME_BUDGET 限制，失敗或逾時都只回傳目前已有的快取
+    """
+    import time
+    cols = ["date", "ELEC_IDX", "FIN_IDX", "status"]
+    cache = pd.DataFrame(columns=cols)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if SECTOR_CACHE.exists():
+            cache = _read_cache_csv(SECTOR_CACHE)
+            cache["date"] = pd.to_datetime(cache["date"])
+    except Exception as e:
+        print(f"  ⚠️  類股指數快取讀取失敗（{e}），本次重新抓取")
+        cache = pd.DataFrame(columns=cols)
+
+    dates = [pd.Timestamp(x) for x in sorted(set(pd.to_datetime(pd.Series(trade_dates)).dt.normalize()))]
+    done = dict(zip(cache["date"], cache["status"])) if len(cache) else {}
+    recent = set(dates[-3:])
+
+    def need(dt):
+        st = done.get(dt)
+        if st is None:
+            return True
+        if st == "ok":
+            return False
+        return dt in recent
+
+    todo_new = [dt for dt in reversed(dates[-SECTOR_INIT_TDAYS:]) if need(dt)]                 # 新 → 舊
+    todo_old = [dt for dt in reversed(dates[:-SECTOR_INIT_TDAYS]) if need(dt)][:SECTOR_BACKFILL_TDAYS]
+    todo = todo_new + todo_old
+    if not todo:
+        print(f"  ✓  類股指數快取已是最新（{len(cache)} 日）")
+        return cache
+
+    print(f"  📡 證交所類股指數：本次補 {len(todo)} 日（近期 {len(todo_new)}、歷史 {len(todo_old)}）")
+    t0 = time.time(); rows = []; n_fail = 0; noname_seen = False
+    for dt in todo:
+        if time.time() - t0 > SECTOR_TIME_BUDGET:
+            print(f"  ⏱  已達時間上限 {SECTOR_TIME_BUDGET}s，其餘留待下次執行")
+            break
+        elec, fin, st = _fetch_twse_sector_one(dt)
+        if st in ("error", "noname"):
+            n_fail += 1
+            if st == "noname" and not noname_seen:
+                print(f"  ⚠️  {dt.date()} 有資料但找不到「電子類／金融保險類指數」欄位")
+                noname_seen = True
+            if n_fail >= 3:
+                print(f"  ⚠️  證交所連續 {n_fail} 次失敗（{st}），本次停止抓取")
+                break
+        else:
+            n_fail = 0
+            rows.append({"date": dt, "ELEC_IDX": elec, "FIN_IDX": fin, "status": st})
+        time.sleep(SECTOR_REQ_SLEEP)
+
+    if rows:
+        new = pd.DataFrame(rows, columns=cols)
+        base = cache[~cache["date"].isin(new["date"])] if len(cache) else cache
+        cache = pd.concat([base, new], ignore_index=True).sort_values("date").reset_index(drop=True)
+        try:
+            cache.to_csv(SECTOR_CACHE, index=False, float_format="%.17g")
+        except Exception as e:
+            print(f"  ⚠️  類股指數快取寫入失敗（不影響本次日報）：{e}")
+        n_ok = sum(r["status"] == "ok" for r in rows)
+        print(f"  💾 類股指數：本次新增 {n_ok} 日，快取共 {(cache['status'] == 'ok').sum()} 日")
+    return cache
+
+
+def _split_adjust(s: pd.Series, bench: pd.Series = None) -> pd.Series:
+    """
+    備援用：修正 ETF 分割／合併造成的價格斷層（例：0053 於 2026/12 1 拆 8）。
+    台股單日漲跌幅上限 10%，相鄰有效價比值 <0.5 或 >2 只可能是分割。
+    分割常伴隨數日停止交易，期間大盤也會漲跌，所以先用同期間的 bench（加權指數）
+    漲跌幅扣除市場變動，再取最接近的整數倍數，把斷層之前的價格乘上該倍數。
+    """
+    s = pd.to_numeric(s, errors="coerce").astype(float).copy()
+    v = s.dropna()
+    if len(v) < 2:
+        return s
+    prev_lab = v.index.to_series().shift(1)
+    ratio = v / v.shift(1)
+    for lab, r in ratio.items():
+        if pd.isna(r) or 0.5 <= r <= 2.0:
+            continue
+        r_eff = r
+        try:
+            if bench is not None:
+                b0, b1 = float(bench.loc[prev_lab[lab]]), float(bench.loc[lab])
+                if b0 > 0 and b1 > 0:
+                    r_eff = r / (b1 / b0)
+        except Exception:
+            pass
+        k = (1.0 / round(1.0 / r_eff)) if r_eff < 1 else float(round(r_eff))
+        s.loc[s.index < lab] = s.loc[s.index < lab] * k
+        print(f"  ℹ️  偵測到價格斷層（比值 {r:.3f}，扣除大盤變動後 {r_eff:.3f}），斷層前價格 × {k:g}")
+    return s
+
+
+def _hold_ratio_on_gaps(e: pd.Series, f: pd.Series):
+    """
+    任一邊缺值的日子，兩邊都沿用「同一個最後有效日」的數值，
+    讓電金比停在最後一個真實值，而不是拿過期的電子價格去除最新的金融價格。
+    """
+    valid = e.notna() & f.notna()
+    return e.where(valid).ffill(), f.where(valid).ffill()
+
+
+def _trailing_nan(s: pd.Series) -> int:
+    n = 0
+    for v in reversed(s.tolist()):
+        if pd.isna(v):
+            n += 1
+        else:
+            break
+    return n
+
+
+def attach_style_ratio_inputs(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    ★ v2.11：決定電金比的 ELEC / FIN 數值來源（在 freeze_market_data 之後呼叫）。
+    1) 證交所類股指數足夠 → 用指數（缺最新幾天時沿用前值，同原本 ffill 規則）
+    2) 不足或任何錯誤 → 退回原本 0053 / 0055 欄位，修正分割斷層後 ffill
+    無論哪條路徑都不改動其他欄位，也不寫回 market_data_cache.csv。
+    """
+    out = df.copy()
+    try:
+        cache = update_sector_cache(out["date"])
+        ok = cache[cache["status"] == "ok"].drop_duplicates("date", keep="last").set_index("date")
+        e = pd.to_numeric(out["date"].map(ok["ELEC_IDX"]), errors="coerce")
+        f = pd.to_numeric(out["date"].map(ok["FIN_IDX"]),  errors="coerce")
+        tail = slice(max(0, len(out) - 80), len(out))
+        cover = int((e.iloc[tail].notna() & f.iloc[tail].notna()).sum())
+        if cover >= SECTOR_MIN_COVER:
+            stale = max(_trailing_nan(e), _trailing_nan(f))
+            last_ok = out.loc[e.notna() & f.notna(), "date"].max()
+            out["ELEC"], out["FIN"] = _hold_ratio_on_gaps(e, f)
+            EF_STATUS.update(source="twse", stale_days=stale,
+                             last_date=None if pd.isna(last_ok) else last_ok.date())
+            msg = f"（最新 {stale} 日沿用 {EF_STATUS['last_date']} 指數）" if stale else ""
+            print(f"  ✓  電金比來源：證交所 電子類／金融保險類指數，近 80 日覆蓋 {cover} 日{msg}")
+            return out
+        print(f"  ⚠️  類股指數近 80 日僅 {cover} 日（需 {SECTOR_MIN_COVER}），本次暫用 0053/0055 備援")
+    except Exception as ex:
+        print(f"  ⚠️  類股指數處理失敗（{ex}），本次暫用 0053/0055 備援")
+
+    # ── 備援：原本的 ETF 欄位（修正分割斷層；缺值日兩邊同步沿用最後有效日）──
+    try:
+        if "ELEC" in out.columns and "FIN" in out.columns:
+            bench = pd.to_numeric(out["TWII"], errors="coerce") if "TWII" in out.columns else None
+            e = _split_adjust(out["ELEC"], bench)
+            f = _split_adjust(out["FIN"], bench)
+            stale = max(_trailing_nan(e), _trailing_nan(f))
+            v = out.loc[e.notna() & f.notna(), "date"]
+            last_ok = None if v.empty else pd.Timestamp(v.max()).date()
+            out["ELEC"], out["FIN"] = _hold_ratio_on_gaps(e, f)
+            EF_STATUS.update(source="etf", stale_days=stale, last_date=last_ok)
+            if stale:
+                print(f"  ⚠️  0053/0055 最新 {stale} 日缺資料，電金比沿用 {last_ok} 的數值")
+    except Exception as ex:
+        print(f"  ⚠️  ETF 備援處理失敗（{ex}），電金比維持原始資料")
+    return out
 
 
 def apply_signal_cache(d: pd.DataFrame, ml, ms, gL=None, gS=None):
@@ -964,6 +1231,27 @@ def add_stats_table_to_slide(slide, stats_3yr, stats_ytd):
 
 
 
+def _ok(*vals) -> bool:
+    """★ v2.11 顯示用：全部數值有效才回傳 True（避免表格出現 nan）"""
+    try:
+        return all(np.isfinite(float(v)) for v in vals)
+    except Exception:
+        return False
+
+
+def _fmt4(v) -> str:
+    return f"{v:.4f}" if _ok(v) else "—"
+
+
+def _ef_group_label() -> str:
+    """★ v2.11 顯示用：電金比分組標題標示資料來源／延遲"""
+    if EF_STATUS.get("source") == "etf":
+        return "風格輪動 (電金比・ETF備援)"
+    if EF_STATUS.get("stale_days", 0) > 0:
+        return f"風格輪動 (電金比・延遲{EF_STATUS['stale_days']}日)"
+    return "風格輪動 (電金比)"
+
+
 def add_factor_table_to_slide(slide, d):
     """
     在 PPT slide 上建立可編輯的因子狀況表（取代原本的 matplotlib 圖片）。
@@ -1008,13 +1296,13 @@ def add_factor_table_to_slide(slide, d):
         ('DATA', '5日動量',    f"{mom5:+.2f}%",
          '強多' if mom5 > 2 else ('強空' if mom5 < -2 else '中性'),
          'red' if mom5 > 2 else ('green' if mom5 < -2 else 'neutral')),
-        ('GROUP', '風格輪動 (電金比)'),
-        ('DATA', '電金比',   f"{ef:.4f}",  f"{ef - efp:+.4f}",
-         'red' if ef > efp else 'green'),
-        ('DATA', 'vs 月線',  f"{ef20:.4f}", '站上' if ef > ef20 else '跌破',
-         'red' if ef > ef20 else 'green'),
-        ('DATA', 'vs 季線',  f"{ef60:.4f}", '站上' if ef > ef60 else '跌破',
-         'red' if ef > ef60 else 'green'),
+        ('GROUP', _ef_group_label()),
+        ('DATA', '電金比',   _fmt4(ef),  (f"{ef - efp:+.4f}" if _ok(ef, efp) else '—'),
+         ('red' if ef > efp else 'green') if _ok(ef, efp) else 'neutral'),
+        ('DATA', 'vs 月線',  _fmt4(ef20), ('站上' if ef > ef20 else '跌破') if _ok(ef, ef20) else '—',
+         ('red' if ef > ef20 else 'green') if _ok(ef, ef20) else 'neutral'),
+        ('DATA', 'vs 季線',  _fmt4(ef60), ('站上' if ef > ef60 else '跌破') if _ok(ef, ef60) else '—',
+         ('red' if ef > ef60 else 'green') if _ok(ef, ef60) else 'neutral'),
         ('GROUP', '半導體 (海外+本土)'),
         ('DATA', '費城半導體', f"{sox:,.0f}",  f"{sox_chg:+.2f}%",
          'red' if sox_chg > 0 else 'green'),
@@ -1431,7 +1719,7 @@ def generate_daily_report():
     # ★ 使用台灣時間取得日期
     run_date = datetime.now(TW_TZ).date()
     print("="*60)
-    print(f"  台指策略日報  v15 多因子量化模型  v2.9")
+    print(f"  台指策略日報  v15 多因子量化模型  v2.11")
     print(f"  執行日期：{run_date}  ({datetime.now(TW_TZ).strftime('%H:%M:%S')} 台灣時間)")
     print("="*60)
 
@@ -1441,6 +1729,8 @@ def generate_daily_report():
     df=fetch_market_data()
     # ★ v2.8：行情快照凍結（防 yfinance 除權息回溯調整 / FinMind 事後校正）
     df=freeze_market_data(df)
+    # ★ v2.11：電金比改用證交所類股指數（失敗自動退回 0053/0055 備援），不影響其他欄位
+    df=attach_style_ratio_inputs(df)
 
     print(f"✓ 資料：{len(df)} 個交易日  "
           f"({df['date'].iloc[0].date()} ~ {df['date'].iloc[-1].date()})")
